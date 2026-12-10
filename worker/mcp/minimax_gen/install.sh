@@ -24,9 +24,10 @@ install -m 0644 "$SRC_DIR/server.py" "$SRC_DIR/requirements.txt" "$DEST/"
 "$DEST/venv/bin/python" -c "import ast,sys; ast.parse(open('$DEST/server.py').read()); import mcp.server, boto3"
 
 claude mcp remove --scope user minimax-gen >/dev/null 2>&1 || true
-claude mcp add --scope user --transport stdio \
+# The server name goes before -e: -e takes several values and would swallow it.
+claude mcp add minimax-gen --scope user --transport stdio \
   -e MINIMAX_BUCKET="$BUCKET" -e MINIMAX_REGION="$REGION" \
-  minimax-gen -- "$DEST/venv/bin/python" "$DEST/server.py"
+  -- "$DEST/venv/bin/python" "$DEST/server.py"
 
 claude mcp get minimax-gen
 echo "installed minimax-gen MCP server in $DEST"
