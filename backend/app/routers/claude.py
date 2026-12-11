@@ -142,7 +142,10 @@ def _validate_model(model: str | None) -> str | None:
 CLOSED_STATES = {"CLOSED", "FAILED"}
 MAX_MESSAGE_CHARS = 20000
 MAX_INBOX = 500
-MAX_OPEN_SESSIONS_PER_USER = 10
+# Open (not ended) sessions per user. 0 = no limit: an idle session is only a
+# DynamoDB row plus a transcript on the worker; the worker shuts its Claude Code
+# process down after IDLE_RELEASE_SECONDS and resumes it on the next message.
+MAX_OPEN_SESSIONS_PER_USER = int(os.environ.get("LOOM_CLAUDE_MAX_OPEN_SESSIONS", "0"))
 WORKER_ONLINE_SECONDS = 90
 STREAM_POLL_SECONDS = 0.5
 STREAM_KEEPALIVE_SECONDS = 15
@@ -439,17 +442,18 @@ def create_session(req: CreateSessionRequest, user: UserInfo = Depends(require_s
     _require_enabled()
     worker_id = req.worker_id or _env("LOOM_CLAUDE_DEFAULT_WORKER", "loom-worker-1")
 
-    open_sessions = _sessions().query(
-        IndexName="by_created",
-        KeyConditionExpression=Key("kind").eq(KIND),
-        FilterExpression=Attr("submitted_by").eq(user.username) & Attr("status").is_in(
-            ["IDLE", "RUNNING", "WAITING_APPROVAL"]),
-        ScanIndexForward=False,
-        Limit=200,
-    ).get("Items", [])
-    if len(open_sessions) >= MAX_OPEN_SESSIONS_PER_USER:
-        raise HTTPException(status_code=429,
-                            detail=f"At most {MAX_OPEN_SESSIONS_PER_USER} open sessions per user; end one first")
+    if MAX_OPEN_SESSIONS_PER_USER > 0:
+        open_sessions = _sessions().query(
+            IndexName="by_created",
+            KeyConditionExpression=Key("kind").eq(KIND),
+            FilterExpression=Attr("submitted_by").eq(user.username) & Attr("status").is_in(
+                ["IDLE", "RUNNING", "WAITING_APPROVAL"]),
+            ScanIndexForward=False,
+            Limit=200,
+        ).get("Items", [])
+        if len(open_sessions) >= MAX_OPEN_SESSIONS_PER_USER:
+            raise HTTPException(status_code=429,
+                                detail=f"At most {MAX_OPEN_SESSIONS_PER_USER} open sessions per user; end one first")
 
     session_id = uuid.uuid4().hex[:16]
     now = _now_iso()

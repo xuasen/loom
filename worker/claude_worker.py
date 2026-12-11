@@ -66,7 +66,9 @@ MODEL = os.environ.get("ANTHROPIC_MODEL", "us.anthropic.claude-sonnet-5-5")
 MAX_TURNS = int(os.environ.get("MAX_TURNS", "200"))
 APPROVAL_TIMEOUT_S = int(os.environ.get("APPROVAL_TIMEOUT_SECONDS", "1800"))
 EVENT_TTL_DAYS = int(os.environ.get("EVENT_TTL_DAYS", "365"))
-IDLE_RELEASE_SECONDS = int(os.environ.get("IDLE_RELEASE_SECONDS", "1800"))
+# A conversation with no new message for this long has its Claude Code process
+# shut down; the transcript stays on disk and the next message resumes it.
+IDLE_RELEASE_SECONDS = int(os.environ.get("IDLE_RELEASE_SECONDS", "600"))
 MAX_LIVE_SESSIONS = int(os.environ.get("MAX_LIVE_SESSIONS", "4"))
 # Web Push: the worker signs notifications with its own VAPID key (generated on
 # first start, kept on this host only) and posts them to the browser's push
