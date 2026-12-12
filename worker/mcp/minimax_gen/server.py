@@ -11,7 +11,7 @@ Configuration (environment, set when the server is registered):
   MINIMAX_REGION        default us-east-1
   MINIMAX_QUEUE         default minimax-gpu
   MINIMAX_IMAGE_SERVE_JOBDEF  default minimax-image-serve
-  MINIMAX_VIDEO_JOBDEF  default minimax-video
+  MINIMAX_VIDEO_SERVE_JOBDEF  default minimax-video-serve
   MINIMAX_LOG_GROUP     default /minimax/batch
   MINIMAX_SAVE_ROOT     files may only be read/written under this dir (default $HOME)
   MINIMAX_DEFAULT_DIR   default save dir (default ~/minimax-outputs)
@@ -37,7 +37,7 @@ REGION = os.environ.get("MINIMAX_REGION", "us-east-1")
 BUCKET = os.environ.get("MINIMAX_BUCKET", "")
 QUEUE = os.environ.get("MINIMAX_QUEUE", "minimax-gpu")
 IMAGE_SERVE_JOBDEF = os.environ.get("MINIMAX_IMAGE_SERVE_JOBDEF", "minimax-image-serve")
-VIDEO_JOBDEF = os.environ.get("MINIMAX_VIDEO_JOBDEF", "minimax-video")
+VIDEO_SERVE_JOBDEF = os.environ.get("MINIMAX_VIDEO_SERVE_JOBDEF", "minimax-video-serve")
 LOG_GROUP = os.environ.get("MINIMAX_LOG_GROUP", "/minimax/batch")
 SAVE_ROOT = os.path.realpath(os.path.expanduser(os.environ.get("MINIMAX_SAVE_ROOT", "~")))
 DEFAULT_DIR = os.path.realpath(os.path.expanduser(os.environ.get("MINIMAX_DEFAULT_DIR", "~/minimax-outputs")))
@@ -59,13 +59,15 @@ mcp = MCPServer(
     "minimax-gen",
     instructions=(
         "Generate images (MiniMax H3-Image: text-to-image and reference-image editing) and short "
-        "videos with sound (MiniMax H3: text-to-video) on a private GPU service. Images run on a "
-        "server that keeps the model loaded: ~10-15 s per image while it is up, and it stays up "
-        "10 minutes after the last image. Starting it from cold takes ~10-12 minutes; tell the user "
-        "that once instead of resubmitting. A 5 s video is a separate job (~10 min plus ~4 min). "
-        "To give the file to the user, pass save_dir = your session's outputs directory. If a call "
-        "returns WAITING or RUNNING, call wait_job with the returned id instead of submitting again. "
-        "image_server shows or stops the image server."
+        "videos with sound (MiniMax H3: text-to-video) on a private GPU service. Images and videos "
+        "each run on a server that keeps its model loaded and stays up 10 minutes after its last "
+        "request: ~10-15 s per image, ~4-7 min per video clip, processed one at a time in order. "
+        "Starting a server from cold takes ~10-12 minutes, and only one server (image or video) runs "
+        "at a time, so the other kind waits until it idles out. Tell the user once instead of "
+        "resubmitting. For several clips, call generate_video with wait=false for each, then "
+        "wait_job on each request_id. To give the file to the user, pass save_dir = your session's "
+        "outputs directory. If a call returns WAITING or RUNNING, call wait_job with the returned id "
+        "instead of submitting again. gpu_server shows or stops the servers."
     ),
 )
 
@@ -202,26 +204,42 @@ async def _wait(ctx: Context | None, job_id: str, max_wait: int, save_dir: str |
 # io/<run>/done.json or error.json. Loading costs ~6 min; a request ~10-15 s.
 
 ACTIVE = ("SUBMITTED", "PENDING", "RUNNABLE", "STARTING", "RUNNING")
-SERVER_PREFIX = "imgsrv-"
+# kind -> (server job-name prefix, job definition, request queue prefix)
+SERVERS = {
+    "image": ("imgsrv-", IMAGE_SERVE_JOBDEF, "io/queue/"),
+    "video": ("vidsrv-", VIDEO_SERVE_JOBDEF, "io/vqueue/"),
+}
 
 
-def _active_servers() -> list[dict[str, Any]]:
+def _kind_of(run: str) -> str:
+    return "video" if run.startswith("vid-") else "image"
+
+
+def _active_servers(kind: str | None = None) -> list[dict[str, Any]]:
+    prefixes = tuple(SERVERS[k][0] for k in ([kind] if kind else SERVERS))
     b = _client("batch")
     found = []
     for st in ACTIVE:
         for page in b.get_paginator("list_jobs").paginate(jobQueue=QUEUE, jobStatus=st):
-            found += [j for j in page["jobSummaryList"] if j["jobName"].startswith(SERVER_PREFIX)]
+            found += [j for j in page["jobSummaryList"] if j["jobName"].startswith(prefixes)]
     return found
 
 
-def _ensure_server() -> tuple[str, str, bool]:
-    """Return (job_id, status, started_now); submit a server if none is active."""
-    servers = _active_servers()
+def _ensure_server(kind: str = "image") -> tuple[str, str, bool]:
+    """Return (job_id, status, started_now); submit a server of this kind if none is active."""
+    servers = _active_servers(kind)
     if servers:
         s = max(servers, key=lambda j: j["createdAt"])
         return s["jobId"], s["status"], False
-    run = f"{SERVER_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
-    return _submit(IMAGE_SERVE_JOBDEF, run, {}), "SUBMITTED", True
+    prefix, jobdef, _ = SERVERS[kind]
+    run = f"{prefix}{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+    return _submit(jobdef, run, {}), "SUBMITTED", True
+
+
+def _enqueue(kind: str, run: str, req: dict[str, Any]) -> None:
+    _client("s3").put_object(Bucket=BUCKET, Key=f"{SERVERS[kind][2]}{run}.json",
+                             Body=json.dumps(req, ensure_ascii=False).encode(),
+                             ContentType="application/json")
 
 
 def _marker(run: str, name: str) -> dict[str, Any] | None:
@@ -253,7 +271,7 @@ async def _wait_request(ctx: Context | None, run: str, max_wait: int, save_dir: 
             return {"request_id": run, "status": "FAILED", "reason": err.get("error", "")}
         # Keep a server alive for the queued request (it may have just idled out).
         if time.monotonic() - checked > 30:
-            server, status, _ = await asyncio.to_thread(_ensure_server)
+            server, status, _ = await asyncio.to_thread(_ensure_server, _kind_of(run))
             checked = time.monotonic()
         if elapsed >= max_wait:
             return {"request_id": run, "status": "WAITING", "server_job_id": server, "server_status": status,
@@ -311,9 +329,8 @@ async def generate_image(
     req: dict[str, Any] = {"prompt": prompt, "out_key": f"io/{run}/out.png"}
     if reference_images:
         req["ref_keys"] = await asyncio.to_thread(_upload_refs, run, reference_images)
-    await asyncio.to_thread(_client("s3").put_object, Bucket=BUCKET, Key=f"io/queue/{run}.json",
-                            Body=json.dumps(req).encode(), ContentType="application/json")
-    server, status, _ = await asyncio.to_thread(_ensure_server)
+    await asyncio.to_thread(_enqueue, "image", run, req)
+    server, status, _ = await asyncio.to_thread(_ensure_server, "image")
     if not wait:
         return {"request_id": run, "status": "QUEUED", "server_job_id": server, "server_status": status}
     return await _wait_request(ctx, run, max(60, max_wait_seconds), save_dir, filename)
@@ -335,12 +352,14 @@ async def generate_video(
 ) -> dict[str, Any]:
     """Generate a short MP4 with synchronized audio from text (MiniMax H3, text-to-video).
 
-    duration_seconds must be 4-15. The service currently runs on 4 GPUs with
-    layerwise offload at 16 denoise steps: a 5 s 768p clip takes about 4 minutes
-    once the GPUs are up. Describe the scene, motion and sound in English.
+    duration_seconds must be 4-15. Requests go to a video server that keeps the
+    model loaded (4 GPUs, layerwise offload, 16 denoise steps) and handles them one
+    at a time: ~4-7 minutes per clip once it is up, ~10-12 minutes to start from
+    cold. Describe the scene, motion and sound in English.
 
-    save_dir: where to write the MP4 (use your session outputs directory to hand it
-    to the user). If status is not SUCCEEDED or FAILED, call wait_job(job_id).
+    For a batch of clips, call this with wait=false for each clip, then wait_job
+    on each request_id. save_dir: where to write the MP4 (use your session outputs
+    directory to hand it to the user). If status is WAITING, call wait_job(request_id).
     """
     _require_config()
     if not prompt.strip():
@@ -350,14 +369,15 @@ async def generate_video(
     if width % 32 or height % 32 or not (256 <= width <= 2048 and 256 <= height <= 2048):
         raise ToolError("width/height must be multiples of 32 between 256 and 2048")
     run = _run_id("vid")
-    env = {"PROMPT": prompt, "OUT_KEY": f"io/{run}/out.mp4",
-           "DURATION": str(float(duration_seconds)), "WIDTH": str(width), "HEIGHT": str(height)}
+    req: dict[str, Any] = {"prompt": prompt, "out_key": f"io/{run}/out.mp4",
+                           "duration": float(duration_seconds), "width": width, "height": height}
     if seed is not None:
-        env["SEED"] = str(int(seed))
-    job_id = await asyncio.to_thread(_submit, VIDEO_JOBDEF, run, env)
+        req["seed"] = int(seed)
+    await asyncio.to_thread(_enqueue, "video", run, req)
+    server, status, _ = await asyncio.to_thread(_ensure_server, "video")
     if not wait:
-        return {"job_id": job_id, "status": "SUBMITTED"}
-    return await _wait(ctx, job_id, max(60, max_wait_seconds), save_dir, filename)
+        return {"request_id": run, "status": "QUEUED", "server_job_id": server, "server_status": status}
+    return await _wait_request(ctx, run, max(60, max_wait_seconds), save_dir, filename)
 
 
 @mcp.tool()
@@ -369,20 +389,23 @@ async def wait_job(
     max_wait_seconds: int = 1200,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """Wait for a result and download it: pass the request_id from generate_image or the
-    job_id from generate_video."""
+    """Wait for a result and download it: pass the request_id returned by generate_image
+    or generate_video (a Batch job id from older calls also works)."""
     _require_config()
-    if re.fullmatch(r"(img|edit)-\d{8}-\d{6}-[0-9a-f]{6}", job_id):
+    if re.fullmatch(r"(img|edit|vid)-\d{8}-\d{6}-[0-9a-f]{6}", job_id):
         return await _wait_request(ctx, job_id, max(30, max_wait_seconds), save_dir, filename)
     return await _wait(ctx, job_id, max(30, max_wait_seconds), save_dir, filename)
 
 
 @mcp.tool()
 @_tool
-async def image_server(action: str = "status") -> dict[str, Any]:
-    """Show ("status") or stop ("stop") the image GPU server. It stops by itself 10 minutes
-    after the last image; stop it early when the user is done, to stop GPU billing."""
-    servers = await asyncio.to_thread(_active_servers)
+async def gpu_server(action: str = "status", kind: str = "all") -> dict[str, Any]:
+    """Show ("status") or stop ("stop") the GPU servers; kind is "image", "video" or "all".
+    Each stops by itself 10 minutes after its last request; stop it early when the user
+    is done, to stop GPU billing. Stopping the video server leaves queued clips queued."""
+    if kind not in ("all", *SERVERS):
+        raise ToolError('kind must be "image", "video" or "all"')
+    servers = await asyncio.to_thread(_active_servers, None if kind == "all" else kind)
     if action == "stop":
         for s in servers:
             await asyncio.to_thread(_client("batch").terminate_job, jobId=s["jobId"],
