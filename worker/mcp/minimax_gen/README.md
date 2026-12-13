@@ -1,7 +1,7 @@
 # minimax-gen MCP server
 
 Gives Claude Code sessions on the Baton worker image and video generation through
-the private MiniMax service (AWS Batch on g6e Spot GPUs, stack `minimax`):
+the private MiniMax service (AWS Batch on on-demand g6e.12xlarge GPUs, stack `minimax`):
 
 | Tool | What it does |
 |---|---|
@@ -22,12 +22,12 @@ the worker's own config are refused.
 Requests are JSON files in the bucket (`io/queue/` for images, `io/vqueue/` for
 videos). A server job per kind (`minimax-image-serve`, `minimax-video-serve`)
 loads its model once, works through its queue in order and exits 10 minutes
-after the last request, so the GPUs scale to zero when idle. Weights are cached
-on the instance disk (`/var/minimax-models`), so a later server on the same
-instance skips the 130 GB S3 copy. The first request after a quiet period waits
-about 10-12 minutes for an instance and model load; after that an image takes
-about 10 s and a 5 s video about 4-7 minutes. Only one server runs at a time
-(Spot quota), so an image request waits while the video server is busy. Calls
+after the last request, so the GPUs scale to zero when idle. Weights are copied
+from S3 to the instance's local NVMe (`/var/minimax-models`) when a server
+starts. The first request after a quiet period waits about 10 minutes for an
+instance and model load; after that an image takes about 10 s and a 5 s video
+about 4-5 minutes. The image and video servers run on separate instances (up to
+two at a time), so neither waits for the other. Calls
 report progress while they wait; a call that hits `max_wait_seconds` returns the
 `request_id` for `wait_job`.
 
