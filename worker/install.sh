@@ -63,6 +63,10 @@ WorkingDirectory=$WORKDIR
 ExecStart=$INSTALL_DIR/venv/bin/python $INSTALL_DIR/claude_worker.py
 Restart=always
 RestartSec=5
+# Stop the worker first and let it stop its Claude Code processes, so turns cut
+# off by a restart are left RUNNING and continued after the next start.
+KillMode=mixed
+TimeoutStopSec=30
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

@@ -1022,6 +1022,13 @@ class LiveSession:
                 watcher.cancel()
                 await flush()
         except Exception as e:  # noqa: BLE001 - report and drop the client; next turn resumes
+            if self.worker.stopping:
+                # The worker is shutting down (deploy/restart) and took Claude Code
+                # with it. Leave the turn RUNNING so the next start continues it
+                # (recover_orphans) instead of ending it with an error.
+                log.info("session %s: turn cut off by shutdown (%s); will continue after restart",
+                         self.sid, type(e).__name__)
+                raise asyncio.CancelledError() from e
             log.exception("session %s: turn failed", self.sid)
             failed = True
             last_text = f"{type(e).__name__}: {e}"
