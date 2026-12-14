@@ -73,6 +73,8 @@ EVENT_TTL_DAYS = int(os.environ.get("EVENT_TTL_DAYS", "365"))
 # shut down; the transcript stays on disk and the next message resumes it.
 IDLE_RELEASE_SECONDS = int(os.environ.get("IDLE_RELEASE_SECONDS", "600"))
 MAX_LIVE_SESSIONS = int(os.environ.get("MAX_LIVE_SESSIONS", "4"))
+# After a restart, continue a turn that the restart cut off (see recover_orphans).
+AUTO_RESUME = os.environ.get("AUTO_RESUME_INTERRUPTED", "1") == "1"
 # Web Push: the worker signs notifications with its own VAPID key (generated on
 # first start, kept on this host only) and posts them to the browser's push
 # service. PUSH_SUBJECT is the contact the push services see (mailto: or https:).
@@ -312,6 +314,34 @@ def finish_turn(sid: str, status: str, cost: float | None, steered: int = 0) -> 
         Key={"task_id": sid}, UpdateExpression=f"SET {sets} ADD #pc :neg",
         ExpressionAttributeNames=names, ExpressionAttributeValues=values,
     )
+
+
+RESUME_TEXT = (
+    "[系统消息] 上一轮回复被 worker 重启打断了。请先检查已经完成的部分（已写好的文件、已提交的任务、"
+    "已生成的结果），然后从中断的地方继续完成原来的请求，不要重复已经完成的工作。"
+)
+
+
+def queue_resume(sid: str) -> bool:
+    """Queue an automatic "continue" message, only if nothing else is waiting.
+    Returns False when the session is closed or the user already sent more."""
+    msg = {"id": uuid.uuid4().hex[:12], "text": RESUME_TEXT, "by": "system", "at": now_iso(),
+           "auto_resume": True}
+    try:
+        sessions_t.update_item(
+            Key={"task_id": sid},
+            UpdateExpression="SET #in = list_append(#in, :m), #u = :t ADD #pc :one",
+            ConditionExpression="#s = :idle AND #pc = :zero AND #cr = :f AND #w = :w",
+            ExpressionAttributeNames={"#in": "inbox", "#u": "updated_at", "#pc": "pending_count",
+                                      "#s": "status", "#cr": "close_requested", "#w": "worker_id"},
+            ExpressionAttributeValues={":m": [msg], ":t": now_iso(), ":one": 1, ":zero": 0,
+                                       ":idle": "IDLE", ":f": False, ":w": WORKER_ID},
+        )
+        return True
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def download_attachments(sid: str, attachments: list[dict]) -> list[dict]:
@@ -1096,15 +1126,29 @@ class Worker:
             await asyncio.sleep(HEARTBEAT_SECONDS)
 
     async def recover_orphans(self) -> None:
-        """A turn cut off by a restart is reported and skipped (not re-run)."""
+        """A turn cut off by a restart (deploy, reboot, crash) is ended, and the
+        conversation continues by itself: a "continue" message is queued that
+        resumes the same Claude Code session, so its context is intact. Not done
+        when the user already queued another message (that one continues it), or
+        when the cut-off turn was itself an automatic continuation (no loops)."""
         for item in await asyncio.to_thread(my_sessions, {"RUNNING", "WAITING_APPROVAL"}):
             sid = item["task_id"]
             try:
                 stream = EventStream(sid, int(item.get("last_seq") or 0))
-                await stream.emit("error", message="Worker restarted during this turn; it was stopped. "
-                                                   "Send a message to continue the conversation.")
+                inbox = item.get("inbox") or []
+                consumed = int(item.get("consumed") or 0)
+                cut = inbox[consumed] if consumed < len(inbox) else {}
                 await asyncio.to_thread(finish_turn, sid, "IDLE", None)
                 await asyncio.to_thread(set_fields, sid, pending_approvals={})
+                resumed = False
+                if AUTO_RESUME and not cut.get("auto_resume") and not item.get("close_requested"):
+                    resumed = await asyncio.to_thread(queue_resume, sid)
+                if resumed:
+                    await stream.emit("error", message="Worker 重启打断了这一轮，正在自动继续。")
+                    log.info("session %s: interrupted turn queued for automatic continuation", sid)
+                else:
+                    await stream.emit("error", message="Worker restarted during this turn; it was stopped. "
+                                                       "Send a message to continue the conversation.")
                 await stream.emit("status", status="IDLE", message=None)
             except Exception:  # noqa: BLE001
                 log.exception("session %s: orphan recovery failed", sid)
