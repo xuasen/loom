@@ -6,6 +6,9 @@ A session is one ongoing Claude Code conversation, like a terminal running
 keeps a live ClaudeSDKClient per active session (released after
 IDLE_RELEASE_SECONDS or when the session closes); the next message re-opens it
 with ``resume=<claude session id>``, so a conversation survives worker restarts.
+Up to MAX_LIVE_SESSIONS sessions run turns at the same time; when all slots are
+taken, the least recently used session that is not mid-turn is released to make
+room, and if every slot is mid-turn the new turn waits for one to finish.
 
 The host accepts no inbound connections. This process only connects out:
 - AWS IoT Core (MQTT over WSS, IAM SigV4) to be woken for new messages,
@@ -1025,6 +1028,11 @@ class Worker:
         self.wake = asyncio.Event()
         self.control = asyncio.Event()
         self.live: dict[str, LiveSession] = {}
+        # Turns in flight, one task per session: sessions run side by side, and
+        # within a session turns stay strictly in order.
+        self.tasks: dict[str, asyncio.Task] = {}
+        # Sessions told they are queued for a slot: sid -> inbox index notified.
+        self.waiting: dict[str, int] = {}
         self.stopping = False
         self.mqtt = None
         self.background: set[asyncio.Task] = set()
@@ -1103,16 +1111,75 @@ class Worker:
                 await self.fail_session(sid)
 
     async def release_idle(self) -> None:
+        """Put idle conversations to sleep: shut their Claude Code process down.
+        The transcript stays on disk and the next message resumes it. A session
+        in the middle of a turn (including one waiting for approval) is never
+        touched."""
         now = time.monotonic()
         closed = {i["task_id"] for i in await asyncio.to_thread(my_sessions, {"CLOSED", "FAILED"})}
         for sid, live in list(self.live.items()):
+            if sid in self.tasks:
+                continue
             if sid in closed or now - live.last_used > IDLE_RELEASE_SECONDS:
                 await live.release()
                 del self.live[sid]
-        while len(self.live) > MAX_LIVE_SESSIONS:
-            sid, live = min(self.live.items(), key=lambda kv: kv[1].last_used)
-            await live.release()
-            del self.live[sid]
+        while len(self.live) > MAX_LIVE_SESSIONS and await self._evict_lru():
+            pass
+
+    async def _evict_lru(self) -> bool:
+        """Release the least recently used session that is not mid-turn."""
+        idle = [(sid, live) for sid, live in self.live.items() if sid not in self.tasks]
+        if not idle:
+            return False
+        sid, live = min(idle, key=lambda kv: kv[1].last_used)
+        log.info("session %s: released to make room (idle %.0fs)", sid, time.monotonic() - live.last_used)
+        await live.release()
+        del self.live[sid]
+        return True
+
+    async def _make_room(self) -> bool:
+        """Ensure a slot for one more live session. Slots are held by live
+        sessions and by turns starting up; if all MAX_LIVE_SESSIONS are mid-turn
+        there is no room and the new turn waits."""
+        if len(set(self.live) | set(self.tasks)) < MAX_LIVE_SESSIONS:
+            return True
+        return await self._evict_lru()
+
+    async def _note_waiting(self, item: dict) -> None:
+        """Tell the user once per message that it is queued for a free slot."""
+        sid = item["task_id"]
+        index = int(item.get("consumed") or 0)
+        if self.waiting.get(sid) == index:
+            return
+        self.waiting[sid] = index
+        stream = EventStream(sid, int(item.get("last_seq") or 0))
+        await stream.emit("status", status="IDLE",
+                          message=f"排队中：{MAX_LIVE_SESSIONS} 个对话都在运行，有空位后自动开始")
+
+    async def dispatch_pending(self) -> None:
+        """Start a turn for every session with a queued message, oldest first,
+        as long as a slot is free. Never blocks on a turn."""
+        for item in await asyncio.to_thread(my_sessions, {"IDLE"}, True):
+            sid = item["task_id"]
+            if sid in self.tasks:
+                continue
+            if sid not in self.live and not await self._make_room():
+                await self._note_waiting(item)
+                continue
+            if not await asyncio.to_thread(claim_turn, sid):
+                continue
+            self.waiting.pop(sid, None)
+            self.tasks[sid] = asyncio.create_task(self._turn_task(sid))
+
+    async def _turn_task(self, sid: str) -> None:
+        try:
+            await self.run_one_turn(sid)
+        except Exception:  # noqa: BLE001 - one bad session must not kill the worker
+            log.exception("session %s: turn bookkeeping failed", sid)
+            await self.fail_session(sid)
+        finally:
+            self.tasks.pop(sid, None)
+            self.wake.set()  # the session may have more queued, or a slot is free now
 
     async def fire_due_schedules(self, force: bool = False) -> bool:
         """Send any scheduled prompts that are due. Returns True if one fired."""
@@ -1164,37 +1231,35 @@ class Worker:
         log.info("Worker %s ready (workdir=%s, model=%s)", WORKER_ID, WORKDIR, MODEL)
         try:
             while not self.stopping:
-                ran = False
+                # Clear before the work, not after: a wake-up raised while we
+                # dispatch (a turn ending, a new message) is kept for the wait.
+                forced = self.wake.is_set()
+                self.wake.clear()
                 try:
                     try:
-                        await self.fire_due_schedules(force=self.wake.is_set())
+                        await self.fire_due_schedules(force=forced)
                     except Exception:  # noqa: BLE001 - schedules must not stop sessions
                         log.exception("schedule check failed")
-                    for item in await asyncio.to_thread(my_sessions, {"IDLE"}, True):
-                        if await asyncio.to_thread(claim_turn, item["task_id"]):
-                            ran = True
-                            try:
-                                await self.run_one_turn(item["task_id"])
-                            except Exception:  # noqa: BLE001 - one bad session must not kill the worker
-                                log.exception("session %s: turn bookkeeping failed", item["task_id"])
-                                await self.fail_session(item["task_id"])
-                            break
+                    await self.dispatch_pending()
                     await self.close_requested_idle()
                     await self.release_idle()
                 except Exception:  # noqa: BLE001 - transient AWS errors: back off and retry
                     log.exception("worker loop error; retrying in %ss", POLL_SECONDS)
                     await asyncio.sleep(POLL_SECONDS)
                     continue
-                if ran:
-                    continue
-                self.wake.clear()
                 try:
                     await asyncio.wait_for(self.wake.wait(), timeout=POLL_SECONDS)
                 except asyncio.TimeoutError:
                     pass
         finally:
             hb.cancel()
-            for live in self.live.values():
+            # Turns cut off here are reported by recover_orphans on the next start.
+            running = list(self.tasks.values())
+            for task in running:
+                task.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
+            for live in list(self.live.values()):
                 await live.release()
             if self.mqtt is not None:
                 self.mqtt.stop()
