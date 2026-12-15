@@ -9,7 +9,8 @@ network and no credentials are handled here.
 Configuration (environment, set when the server is registered):
   MINIMAX_BUCKET        private bucket of the minimax stack (required)
   MINIMAX_REGION        default us-east-1
-  MINIMAX_QUEUE         default minimax-gpu
+  MINIMAX_QUEUE         default minimax-gpu (image server)
+  MINIMAX_VIDEO_QUEUE   default minimax-video (video server, g6e.48xlarge)
   MINIMAX_IMAGE_SERVE_JOBDEF  default minimax-image-serve
   MINIMAX_VIDEO_SERVE_JOBDEF  default minimax-video-serve
   MINIMAX_LOG_GROUP     default /minimax/batch
@@ -36,6 +37,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 REGION = os.environ.get("MINIMAX_REGION", "us-east-1")
 BUCKET = os.environ.get("MINIMAX_BUCKET", "")
 QUEUE = os.environ.get("MINIMAX_QUEUE", "minimax-gpu")
+VIDEO_QUEUE = os.environ.get("MINIMAX_VIDEO_QUEUE", "minimax-video")
 IMAGE_SERVE_JOBDEF = os.environ.get("MINIMAX_IMAGE_SERVE_JOBDEF", "minimax-image-serve")
 VIDEO_SERVE_JOBDEF = os.environ.get("MINIMAX_VIDEO_SERVE_JOBDEF", "minimax-video-serve")
 LOG_GROUP = os.environ.get("MINIMAX_LOG_GROUP", "/minimax/batch")
@@ -61,10 +63,12 @@ mcp = MCPServer(
         "Generate images (MiniMax H3-Image: text-to-image and reference-image editing) and short "
         "videos with sound (MiniMax H3: text-to-video) on a private GPU service. Images and videos "
         "each run on a server that keeps its model loaded and stays up 10 minutes after its last "
-        "request: ~10-15 s per image, ~4-7 min per video clip, processed one at a time in order. "
+        "request: ~10-15 s per image, a few minutes per video clip, processed one at a time. "
         "Starting a server from cold takes ~10 minutes; the image and video servers run on separate "
         "GPU instances, so one does not wait for the other. Tell the user once instead of "
-        "resubmitting. For several clips, call generate_video with wait=false for each, then "
+        "resubmitting. generate_video also animates images: first_frame/last_frame for keyframes, "
+        "reference_images to keep characters consistent. For several clips, call generate_video "
+        "with wait=false for each, then "
         "wait_job on each request_id. To give the file to the user, pass save_dir = your session's "
         "outputs directory. If a call returns WAITING or RUNNING, call wait_job with the returned id "
         "instead of submitting again. gpu_server shows or stops the servers."
@@ -122,10 +126,10 @@ def _upload_refs(run: str, paths: list[str]) -> list[str]:
     return keys
 
 
-def _submit(jobdef: str, run: str, env: dict[str, str]) -> str:
+def _submit(jobdef: str, run: str, env: dict[str, str], queue: str = QUEUE) -> str:
     r = _client("batch").submit_job(
         jobName=run,
-        jobQueue=QUEUE,
+        jobQueue=queue,
         jobDefinition=jobdef,
         containerOverrides={"environment": [{"name": k, "value": v} for k, v in env.items()]},
         tags={"app": "minimax", "client": "baton-mcp"},
@@ -204,10 +208,10 @@ async def _wait(ctx: Context | None, job_id: str, max_wait: int, save_dir: str |
 # io/<run>/done.json or error.json. Loading costs ~6 min; a request ~10-15 s.
 
 ACTIVE = ("SUBMITTED", "PENDING", "RUNNABLE", "STARTING", "RUNNING")
-# kind -> (server job-name prefix, job definition, request queue prefix)
+# kind -> (server job-name prefix, job definition, request queue prefix, Batch queue)
 SERVERS = {
-    "image": ("imgsrv-", IMAGE_SERVE_JOBDEF, "io/queue/"),
-    "video": ("vidsrv-", VIDEO_SERVE_JOBDEF, "io/vqueue/"),
+    "image": ("imgsrv-", IMAGE_SERVE_JOBDEF, "io/queue/", QUEUE),
+    "video": ("vidsrv-", VIDEO_SERVE_JOBDEF, "io/vqueue/", VIDEO_QUEUE),
 }
 
 
@@ -216,12 +220,13 @@ def _kind_of(run: str) -> str:
 
 
 def _active_servers(kind: str | None = None) -> list[dict[str, Any]]:
-    prefixes = tuple(SERVERS[k][0] for k in ([kind] if kind else SERVERS))
     b = _client("batch")
     found = []
-    for st in ACTIVE:
-        for page in b.get_paginator("list_jobs").paginate(jobQueue=QUEUE, jobStatus=st):
-            found += [j for j in page["jobSummaryList"] if j["jobName"].startswith(prefixes)]
+    for k in ([kind] if kind else list(SERVERS)):
+        prefix, _, _, queue = SERVERS[k]
+        for st in ACTIVE:
+            for page in b.get_paginator("list_jobs").paginate(jobQueue=queue, jobStatus=st):
+                found += [j for j in page["jobSummaryList"] if j["jobName"].startswith(prefix)]
     return found
 
 
@@ -231,9 +236,9 @@ def _ensure_server(kind: str = "image") -> tuple[str, str, bool]:
     if servers:
         s = max(servers, key=lambda j: j["createdAt"])
         return s["jobId"], s["status"], False
-    prefix, jobdef, _ = SERVERS[kind]
+    prefix, jobdef, _, queue = SERVERS[kind]
     run = f"{prefix}{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
-    return _submit(jobdef, run, {}), "SUBMITTED", True
+    return _submit(jobdef, run, {}, queue), "SUBMITTED", True
 
 
 def _enqueue(kind: str, run: str, req: dict[str, Any]) -> None:
@@ -341,21 +346,37 @@ async def generate_image(
 async def generate_video(
     prompt: str,
     duration_seconds: float = 5.0,
-    width: int = 1344,
-    height: int = 768,
+    first_frame: str | None = None,
+    last_frame: str | None = None,
+    reference_images: list[str] | None = None,
+    width: int | None = None,
+    height: int | None = None,
     seed: int | None = None,
     save_dir: str | None = None,
     filename: str | None = None,
     wait: bool = True,
-    max_wait_seconds: int = 1500,
+    max_wait_seconds: int = 2400,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    """Generate a short MP4 with synchronized audio from text (MiniMax H3, text-to-video).
+    """Generate a short MP4 with synchronized audio (MiniMax H3). Three modes:
 
-    duration_seconds must be 4-15. Requests go to a video server that keeps the
-    model loaded (4 GPUs, layerwise offload, 16 denoise steps) and handles them one
-    at a time: ~4-7 minutes per clip once it is up, ~10-12 minutes to start from
-    cold. Describe the scene, motion and sound in English.
+    - text only: text-to-video (default 1344x768).
+    - first_frame and/or last_frame (local image paths): the clip starts on
+      first_frame, ends on last_frame, or moves from one to the other. Without
+      width/height the clip keeps the image's aspect ratio (768 px short edge).
+      Use this to animate an image made with generate_image.
+    - reference_images (1-9 local image paths of characters, objects, places):
+      the clip shows those subjects consistently, in a new scene described by the
+      prompt; refer to them as "Image 1", "Image 2" in the prompt. Good for keeping
+      one character the same across several shots. Cannot be combined with
+      first_frame/last_frame.
+
+    duration_seconds must be 4-15. Images: png/jpg/webp up to 30 MB. Requests go
+    to a video server on 8 GPUs that keeps the model loaded and handles clips one
+    at a time; switching between frame mode and reference mode reloads the model
+    (a few minutes), so group clips of the same mode. Starting from cold takes
+    ~10-15 minutes (the first reference-mode clip also downloads its weights once).
+    Describe the scene, motion and sound in English.
 
     For a batch of clips, call this with wait=false for each clip, then wait_job
     on each request_id. save_dir: where to write the MP4 (use your session outputs
@@ -366,11 +387,28 @@ async def generate_video(
         raise ToolError("prompt is empty")
     if not 4 <= duration_seconds <= 15:
         raise ToolError("duration_seconds must be between 4 and 15")
-    if width % 32 or height % 32 or not (256 <= width <= 2048 and 256 <= height <= 2048):
+    if (width is None) != (height is None):
+        raise ToolError("give both width and height, or neither")
+    if width is not None and (width % 32 or height % 32 or not (256 <= width <= 2048 and 256 <= height <= 2048)):
         raise ToolError("width/height must be multiples of 32 between 256 and 2048")
+    refs = list(reference_images or [])
+    frames = [f for f in (first_frame, last_frame) if f]
+    if refs and frames:
+        raise ToolError("use either reference_images or first_frame/last_frame, not both")
+    if len(refs) > 9:
+        raise ToolError("at most 9 reference images")
     run = _run_id("vid")
     req: dict[str, Any] = {"prompt": prompt, "out_key": f"io/{run}/out.mp4",
-                           "duration": float(duration_seconds), "width": width, "height": height}
+                           "duration": float(duration_seconds), "task": "t2va"}
+    if width is not None:
+        req.update(width=width, height=height)
+    if frames:
+        req["task"] = "fl2va"
+        req["frame_indices"] = ([0] if first_frame else []) + ([-1] if last_frame else [])
+        req["ref_keys"] = await asyncio.to_thread(_upload_refs, run, frames)
+    elif refs:
+        req["task"] = "ref2va"
+        req["ref_keys"] = await asyncio.to_thread(_upload_refs, run, refs)
     if seed is not None:
         req["seed"] = int(seed)
     await asyncio.to_thread(_enqueue, "video", run, req)
@@ -433,7 +471,7 @@ async def job_status(job_id: str) -> dict[str, Any]:
 async def cancel_job(job_id: str, reason: str = "cancelled from Claude Code") -> dict[str, Any]:
     """Stop a queued or running generation job (frees the GPU)."""
     job = await asyncio.to_thread(_describe, job_id)
-    if job.get("jobQueue", "").split("/")[-1] != QUEUE:
+    if job.get("jobQueue", "").split("/")[-1] not in (QUEUE, VIDEO_QUEUE):
         raise ToolError("not a minimax generation job")
     await asyncio.to_thread(_client("batch").terminate_job, jobId=job_id, reason=reason[:200])
     return {"job_id": job_id, "status": "TERMINATING"}
