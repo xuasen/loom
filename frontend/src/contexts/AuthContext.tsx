@@ -21,7 +21,6 @@ import {
   type CognitoAuthResult,
 } from "@/api/auth";
 import { setAuthToken, setOnUnauthorized } from "@/api/client";
-import { recordLogin } from "@/api/audit";
 
 interface CognitoUser {
   sub: string;
@@ -285,11 +284,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const sessionId = crypto.randomUUID();
       setBrowserSessionId(sessionId);
-      try {
-        const claims = decodeJwtPayload(newTokens.idToken);
-        const username = (claims.preferred_username as string) || (claims.email as string) || (claims.sub as string);
-        recordLogin(username, sessionId).catch(() => {});
-      } catch { /* ignore */ }
 
       // Clean up URL — if we're on /oauth/callback, navigate to the saved return path
       if (window.location.pathname === "/oauth/callback") {
@@ -490,11 +484,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         const sessionId = crypto.randomUUID();
         setBrowserSessionId(sessionId);
-        try {
-          const claims = decodeJwtPayload(newTokens.idToken);
-          const username = (claims["cognito:username"] as string) || (claims.sub as string);
-          recordLogin(username, sessionId).catch(() => {});
-        } catch { /* ignore */ }
 
         scheduleRefresh(newTokens.accessToken, newTokens.refreshToken);
       }

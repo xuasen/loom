@@ -25,13 +25,7 @@ _HTTPX_CALLS = {"get", "post", "put", "patch", "delete", "head", "options", "req
 _REQUESTS_CALLS = {"get", "post", "put", "patch", "delete", "head", "options", "request", "Session"}
 
 # (module path relative to app/, dotted call) -> why it may bypass net_guard.
-ALLOWED: dict[tuple[str, str], str] = {
-    ("services/bedrock_invocation.py", "urllib.request.urlopen"): (
-        "SigV4-signed POST to the fixed https://bedrock-mantle.<region>.api.aws endpoint. The region "
-        "is the backend's own DEFAULT_REGION, never request input, and the URL prefix is asserted "
-        "immediately before the call."
-    ),
-}
+ALLOWED: dict[tuple[str, str], str] = {}
 
 
 def _dotted(node: ast.AST) -> str | None:

@@ -277,28 +277,7 @@ def _map_external_groups(external_groups: list[str], group_mappings: dict[str, l
 
 
 def _get_active_idp():
-    """Load the active external IdP from the database, if any. Returns None if no active IdP."""
-    try:
-        from app.db import SessionLocal
-        from app.models.identity_provider import IdentityProvider
-        db = SessionLocal()
-        try:
-            idp = db.query(IdentityProvider).filter(IdentityProvider.status == "active").first()
-            if idp:
-                return {
-                    "id": idp.id,
-                    "provider_type": idp.provider_type,
-                    "issuer_url": idp.issuer_url,
-                    "client_id": idp.client_id,
-                    "audience": idp.audience,
-                    "jwks_uri": idp.jwks_uri,
-                    "group_claim_path": idp.group_claim_path,
-                    "group_mappings": idp.get_group_mappings(),
-                }
-        finally:
-            db.close()
-    except Exception as e:
-        logger.warning("Failed to load active IdP: %s", e)
+    """External identity providers are no longer supported; sign-in is Cognito only."""
     return None
 
 

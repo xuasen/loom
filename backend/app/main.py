@@ -1,8 +1,8 @@
 """
-Loom Backend API
+Baton Backend API
 
-FastAPI application for the Loom Agent Builder Playground.
-Provides endpoints for agent registration, invocation, and log retrieval.
+FastAPI application behind the Baton UI: Cognito sign-in and the Claude Code
+session API used by the Claude worker.
 """
 import logging
 import os
@@ -20,8 +20,7 @@ if os.getenv("LOOM_USE_SYSTEM_TRUST_STORE", "").lower() in ("1", "true", "yes"):
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.db import init_db
-from app.routers import a2a, admin, agents, approvals, auth, claude, costs, credentials, evaluations, identity_providers, integrations, invocations, logs, mcp, memories, registry, security, settings, traces
+from app.routers import auth, claude
 
 # Configure logging
 LOG_LEVEL = os.getenv("LOG_LEVEL", "info").upper()
@@ -34,12 +33,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """
-    Application lifespan handler.
-
-    Initializes the database on startup and performs cleanup on shutdown.
-    """
-    logger.info("Initializing Loom backend...")
+    """Application lifespan handler."""
+    logger.info("Initializing Baton backend...")
 
     # Refuse to serve at all if the local-dev auth bypass is enabled somewhere
     # that looks deployed. Deliberately the very first thing in startup: the
@@ -48,37 +43,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.dependencies.auth import assert_local_dev_bypass_not_deployed
     assert_local_dev_bypass_not_deployed()
 
-    # Initialize database (create tables if they don't exist)
-    try:
-        init_db()
-        logger.info("Database initialized successfully")
-    except Exception as e:
-        logger.error(f"Failed to initialize database: {e}")
-        raise
-
-    # Initialize registry client from site_settings (or env var fallback)
-    try:
-        from app.services.registry import init_registry_from_db
-        from app.db import SessionLocal
-        db_session = SessionLocal()
-        try:
-            init_registry_from_db(db_session)
-        finally:
-            db_session.close()
-    except Exception as e:
-        logger.warning("Failed to initialize registry client: %s", e)
-
     yield
 
-    # Cleanup
-    logger.info("Shutting down Loom backend...")
+    logger.info("Shutting down Baton backend...")
 
 
 # Create FastAPI application
 app = FastAPI(
     title="Baton Backend API",
-    description="Backend API for the Loom agent platform",
-    version="1.10.3",
+    description="Backend API for Baton: Claude Code sessions",
+    version="2.0.0",
     lifespan=lifespan,
     docs_url="/api/docs",
     redoc_url="/api/redoc",
@@ -101,34 +75,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Include routers
-app.include_router(a2a.router)
-app.include_router(admin.router)
-app.include_router(agents.router)
-app.include_router(approvals.router)
 app.include_router(auth.router)
 app.include_router(claude.router)
-app.include_router(costs.router)
-app.include_router(credentials.router)
-app.include_router(evaluations.router)
-app.include_router(identity_providers.router)
-app.include_router(integrations.router)
-app.include_router(invocations.router)
-app.include_router(logs.router)
-app.include_router(mcp.router)
-app.include_router(memories.router)
-app.include_router(registry.router)
-app.include_router(security.router)
-app.include_router(settings.router)
-app.include_router(traces.router)
 
 
 @app.get("/")
 async def root() -> dict:
     """Root endpoint - health check."""
     return {
-        "service": "Loom Backend API",
-        "version": "1.10.3",
+        "service": "Baton Backend API",
+        "version": "2.0.0",
         "status": "running"
     }
 
