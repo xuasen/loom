@@ -61,6 +61,11 @@ Resources:
       UserPoolName: !Ref pPoolName
       AdminCreateUserConfig:
         AllowAdminCreateUserOnly: true
+      # Every user signs in with password + an authenticator-app code (TOTP).
+      # A user without a device is walked through setup on the next sign-in.
+      MfaConfiguration: "ON"
+      EnabledMfas:
+        - SOFTWARE_TOKEN_MFA
       Policies:
         PasswordPolicy:
           MinimumLength: 12

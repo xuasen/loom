@@ -12,6 +12,9 @@ import {
   fetchAuthConfig,
   initiateAuth,
   respondToNewPasswordChallenge,
+  respondToTotpChallenge,
+  associateSoftwareToken,
+  completeTotpSetup,
   refreshTokens,
   revokeToken,
   exchangeOIDCCode,
@@ -117,7 +120,13 @@ interface AuthContextValue {
     session: string,
     username: string,
     newPassword: string,
-  ) => Promise<void>;
+  ) => Promise<CognitoAuthResult>;
+  /** Answer SOFTWARE_TOKEN_MFA with a 6-digit code. */
+  submitMfaCode: (session: string, username: string, code: string) => Promise<CognitoAuthResult>;
+  /** Start MFA_SETUP: returns the TOTP secret and the session to verify it with. */
+  startMfaSetup: (session: string) => Promise<{ secret: string; session: string }>;
+  /** Finish MFA_SETUP with the first code from the authenticator app. */
+  finishMfaSetup: (session: string, username: string, code: string) => Promise<CognitoAuthResult>;
   logout: (options?: LogoutOptions) => void;
   logoutIdP: () => void;
   browserSessionId: string | null;
@@ -148,7 +157,10 @@ const AuthContext = createContext<AuthContextValue>({
   authConfig: null,
   login: async () => ({}),
   loginWithOIDC: async () => {},
-  completeNewPassword: async () => {},
+  completeNewPassword: async () => ({}),
+  submitMfaCode: async () => ({}),
+  startMfaSetup: async () => ({ secret: "", session: "" }),
+  finishMfaSetup: async () => ({}),
   logout: () => {},
   logoutIdP: () => {},
   browserSessionId: null,
@@ -522,6 +534,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         config.region,
       );
       processAuthResult(result);
+      return result;
+    },
+    [config, processAuthResult],
+  );
+
+  const submitMfaCode = useCallback(
+    async (session: string, username: string, code: string) => {
+      if (!config) throw new Error("Auth not configured");
+      const result = await respondToTotpChallenge(
+        session, username, code, import.meta.env.VITE_COGNITO_USER_CLIENT_ID, config.region,
+      );
+      processAuthResult(result);
+      return result;
+    },
+    [config, processAuthResult],
+  );
+
+  const startMfaSetup = useCallback(
+    async (session: string) => {
+      if (!config) throw new Error("Auth not configured");
+      const r = await associateSoftwareToken(session, config.region);
+      return { secret: r.SecretCode, session: r.Session };
+    },
+    [config],
+  );
+
+  const finishMfaSetup = useCallback(
+    async (session: string, username: string, code: string) => {
+      if (!config) throw new Error("Auth not configured");
+      const result = await completeTotpSetup(
+        session, username, code, import.meta.env.VITE_COGNITO_USER_CLIENT_ID, config.region,
+      );
+      processAuthResult(result);
+      return result;
     },
     [config, processAuthResult],
   );
@@ -644,6 +690,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         login,
         loginWithOIDC,
         completeNewPassword,
+        submitMfaCode,
+        startMfaSetup,
+        finishMfaSetup,
         logout,
         logoutIdP,
         browserSessionId,

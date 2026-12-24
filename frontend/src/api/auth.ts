@@ -131,6 +131,68 @@ export async function respondToNewPasswordChallenge(
   return response.json() as Promise<CognitoAuthResult>;
 }
 
+async function cognitoCall<T>(region: string, target: string, body: unknown, failure: string): Promise<T> {
+  const response = await fetch(`https://cognito-idp.${region}.amazonaws.com/`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-amz-json-1.1",
+      "X-Amz-Target": `AWSCognitoIdentityProviderService.${target}`,
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const error = (await response.json().catch(() => ({}))) as { message?: string };
+    throw new Error(error.message || `${failure}: ${response.status}`);
+  }
+  return response.json() as Promise<T>;
+}
+
+/** Answer the SOFTWARE_TOKEN_MFA challenge with a code from the authenticator app. */
+export function respondToTotpChallenge(
+  session: string,
+  username: string,
+  code: string,
+  clientId: string,
+  region: string,
+): Promise<CognitoAuthResult> {
+  return cognitoCall<CognitoAuthResult>(region, "RespondToAuthChallenge", {
+    ChallengeName: "SOFTWARE_TOKEN_MFA",
+    ClientId: clientId,
+    Session: session,
+    ChallengeResponses: { USERNAME: username, SOFTWARE_TOKEN_MFA_CODE: code },
+  }, "Verification failed");
+}
+
+/** MFA_SETUP step 1: get a TOTP secret for this sign-in session. */
+export function associateSoftwareToken(
+  session: string,
+  region: string,
+): Promise<{ SecretCode: string; Session: string }> {
+  return cognitoCall(region, "AssociateSoftwareToken", { Session: session }, "Could not start MFA setup");
+}
+
+/** MFA_SETUP step 2: confirm the first code, then finish the sign-in. */
+export async function completeTotpSetup(
+  session: string,
+  username: string,
+  code: string,
+  clientId: string,
+  region: string,
+): Promise<CognitoAuthResult> {
+  const verified = await cognitoCall<{ Status: string; Session: string }>(region, "VerifySoftwareToken", {
+    Session: session,
+    UserCode: code,
+    FriendlyDeviceName: "Authenticator",
+  }, "Verification failed");
+  if (verified.Status !== "SUCCESS") throw new Error("The code was not accepted. Try the next one.");
+  return cognitoCall<CognitoAuthResult>(region, "RespondToAuthChallenge", {
+    ChallengeName: "MFA_SETUP",
+    ClientId: clientId,
+    Session: verified.Session,
+    ChallengeResponses: { USERNAME: username },
+  }, "Sign-in failed");
+}
+
 export async function refreshTokens(
   refreshToken: string,
   clientId: string,
