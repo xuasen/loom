@@ -8,9 +8,12 @@ network and no credentials are handled here.
 
 Configuration (environment, set when the server is registered):
   MINIMAX_BUCKET        private bucket of the minimax stack (required)
-  MINIMAX_REGION        default us-east-1
-  MINIMAX_QUEUE         default minimax-gpu (image server)
-  MINIMAX_VIDEO_QUEUE   default minimax-video (video server, g6e.48xlarge)
+  MINIMAX_REGION        primary region: bucket, request queue (default us-east-1)
+  MINIMAX_GPU_REGIONS   regions with GPU queues, comma separated (default
+                        us-east-1,us-west-2). A server is submitted to all of
+                        them; the first to get a GPU serves and cancels the rest.
+  MINIMAX_QUEUE         default minimax-gpu (image server, g7e.12xlarge)
+  MINIMAX_VIDEO_QUEUE   default minimax-video (video server, g7e.24xlarge)
   MINIMAX_IMAGE_SERVE_JOBDEF  default minimax-image-serve
   MINIMAX_VIDEO_SERVE_JOBDEF  default minimax-video-serve
   MINIMAX_LOG_GROUP     default /minimax/batch
@@ -35,6 +38,7 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
 REGION = os.environ.get("MINIMAX_REGION", "us-east-1")
+GPU_REGIONS = [r.strip() for r in os.environ.get("MINIMAX_GPU_REGIONS", f"{REGION},us-west-2").split(",") if r.strip()]
 BUCKET = os.environ.get("MINIMAX_BUCKET", "")
 QUEUE = os.environ.get("MINIMAX_QUEUE", "minimax-gpu")
 VIDEO_QUEUE = os.environ.get("MINIMAX_VIDEO_QUEUE", "minimax-video")
@@ -52,10 +56,10 @@ REF_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 SENSITIVE = re.compile(r"/(\.aws|\.ssh|\.gnupg|\.config/loom-claude-worker|\.claude\.json)(/|$)")
 
 @functools.cache
-def _client(service: str):
+def _client(service: str, region: str = REGION):
     # Created on first use so the server starts (and lists its tools) even if
     # credentials are momentarily unavailable; errors surface on the tool call.
-    return boto3.client(service, region_name=REGION)
+    return boto3.client(service, region_name=region)
 
 mcp = MCPServer(
     "minimax-gen",
@@ -126,8 +130,9 @@ def _upload_refs(run: str, paths: list[str]) -> list[str]:
     return keys
 
 
-def _submit(jobdef: str, run: str, env: dict[str, str], queue: str = QUEUE) -> str:
-    r = _client("batch").submit_job(
+def _submit(jobdef: str, run: str, env: dict[str, str], queue: str = QUEUE,
+            region: str = REGION) -> str:
+    r = _client("batch", region).submit_job(
         jobName=run,
         jobQueue=queue,
         jobDefinition=jobdef,
@@ -138,10 +143,11 @@ def _submit(jobdef: str, run: str, env: dict[str, str], queue: str = QUEUE) -> s
 
 
 def _describe(job_id: str) -> dict[str, Any]:
-    jobs = _client("batch").describe_jobs(jobs=[job_id])["jobs"]
-    if not jobs:
-        raise ToolError(f"job {job_id} not found")
-    return jobs[0]
+    for region in GPU_REGIONS:
+        jobs = _client("batch", region).describe_jobs(jobs=[job_id])["jobs"]
+        if jobs:
+            return {**jobs[0], "_region": region}
+    raise ToolError(f"job {job_id} not found")
 
 
 def _job_env(job: dict[str, Any]) -> dict[str, str]:
@@ -153,7 +159,7 @@ def _log_tail(job: dict[str, Any], lines: int = 15) -> list[str]:
     if not stream:
         return []
     try:
-        ev = _client("logs").get_log_events(logGroupName=LOG_GROUP, logStreamName=stream,
+        ev = _client("logs", job.get("_region", REGION)).get_log_events(logGroupName=LOG_GROUP, logStreamName=stream,
                                  limit=200, startFromHead=False)["events"]
     except Exception:  # noqa: BLE001 - logs are a diagnostic extra
         return []
@@ -220,13 +226,15 @@ def _kind_of(run: str) -> str:
 
 
 def _active_servers(kind: str | None = None) -> list[dict[str, Any]]:
-    b = _client("batch")
     found = []
-    for k in ([kind] if kind else list(SERVERS)):
-        prefix, _, _, queue = SERVERS[k]
-        for st in ACTIVE:
-            for page in b.get_paginator("list_jobs").paginate(jobQueue=queue, jobStatus=st):
-                found += [j for j in page["jobSummaryList"] if j["jobName"].startswith(prefix)]
+    for region in GPU_REGIONS:
+        b = _client("batch", region)
+        for k in ([kind] if kind else list(SERVERS)):
+            prefix, _, _, queue = SERVERS[k]
+            for st in ACTIVE:
+                for page in b.get_paginator("list_jobs").paginate(jobQueue=queue, jobStatus=st):
+                    found += [{**j, "_region": region} for j in page["jobSummaryList"]
+                              if j["jobName"].startswith(prefix)]
     return found
 
 
@@ -234,11 +242,14 @@ def _ensure_server(kind: str = "image") -> tuple[str, str, bool]:
     """Return (job_id, status, started_now); submit a server of this kind if none is active."""
     servers = _active_servers(kind)
     if servers:
-        s = max(servers, key=lambda j: j["createdAt"])
+        # Report the furthest-along copy (RUNNING beats a still-queued region).
+        s = max(servers, key=lambda j: (ACTIVE.index(j["status"]), j["createdAt"]))
         return s["jobId"], s["status"], False
     prefix, jobdef, _, queue = SERVERS[kind]
     run = f"{prefix}{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
-    return _submit(jobdef, run, {}, queue), "SUBMITTED", True
+    # One copy per GPU region; the first to start cancels the others.
+    ids = [_submit(jobdef, run, {}, queue, region) for region in GPU_REGIONS]
+    return ids[0], "SUBMITTED", True
 
 
 def _enqueue(kind: str, run: str, req: dict[str, Any]) -> None:
@@ -446,12 +457,13 @@ async def gpu_server(action: str = "status", kind: str = "all") -> dict[str, Any
     servers = await asyncio.to_thread(_active_servers, None if kind == "all" else kind)
     if action == "stop":
         for s in servers:
-            await asyncio.to_thread(_client("batch").terminate_job, jobId=s["jobId"],
+            await asyncio.to_thread(_client("batch", s["_region"]).terminate_job, jobId=s["jobId"],
                                     reason="stopped from Claude Code")
         return {"stopped": [s["jobId"] for s in servers]}
     if action != "status":
         raise ToolError('action must be "status" or "stop"')
-    return {"servers": [{"job_id": s["jobId"], "status": s["status"]} for s in servers]}
+    return {"servers": [{"job_id": s["jobId"], "status": s["status"], "region": s["_region"]}
+                        for s in servers]}
 
 
 @mcp.tool()
@@ -473,7 +485,8 @@ async def cancel_job(job_id: str, reason: str = "cancelled from Claude Code") ->
     job = await asyncio.to_thread(_describe, job_id)
     if job.get("jobQueue", "").split("/")[-1] not in (QUEUE, VIDEO_QUEUE):
         raise ToolError("not a minimax generation job")
-    await asyncio.to_thread(_client("batch").terminate_job, jobId=job_id, reason=reason[:200])
+    await asyncio.to_thread(_client("batch", job["_region"]).terminate_job, jobId=job_id,
+                            reason=reason[:200])
     return {"job_id": job_id, "status": "TERMINATING"}
 
 
