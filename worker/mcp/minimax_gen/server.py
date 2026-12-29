@@ -10,7 +10,7 @@ Configuration (environment, set when the server is registered):
   MINIMAX_BUCKET        private bucket of the minimax stack (required)
   MINIMAX_REGION        primary region: bucket, request queue (default us-east-1)
   MINIMAX_GPU_REGIONS   regions with GPU queues, comma separated (default
-                        us-east-1,us-west-2). A server is submitted to all of
+                        us-east-1,us-west-2,ap-northeast-2). A server is submitted to all of
                         them; the first to get a GPU serves and cancels the rest.
   MINIMAX_QUEUE         default minimax-gpu (image server, g7e.12xlarge)
   MINIMAX_VIDEO_QUEUE   default minimax-video (video server, g7e.24xlarge)
@@ -38,7 +38,7 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
 REGION = os.environ.get("MINIMAX_REGION", "us-east-1")
-GPU_REGIONS = [r.strip() for r in os.environ.get("MINIMAX_GPU_REGIONS", f"{REGION},us-west-2").split(",") if r.strip()]
+GPU_REGIONS = [r.strip() for r in os.environ.get("MINIMAX_GPU_REGIONS", f"{REGION},us-west-2,ap-northeast-2").split(",") if r.strip()]
 BUCKET = os.environ.get("MINIMAX_BUCKET", "")
 QUEUE = os.environ.get("MINIMAX_QUEUE", "minimax-gpu")
 VIDEO_QUEUE = os.environ.get("MINIMAX_VIDEO_QUEUE", "minimax-video")
